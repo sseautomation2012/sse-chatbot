@@ -37,6 +37,12 @@ EDGE_TTS_CONFIG_FILE = os.path.join(DIR, "edge_tts_config.json")
 PORT = int(os.environ.get("PORT", "5055"))
 ALLOWED_ORIGIN = os.environ.get("ALLOWED_ORIGIN", "*")
 
+# Telegram lead notifications (optional). Set BOTH on Render to enable:
+#   TELEGRAM_BOT_TOKEN  -> from @BotFather
+#   TELEGRAM_CHAT_ID    -> the owner's numeric id (from @userinfobot) or a group id
+TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+
 
 # ------------------------------------------------------------------ config
 
@@ -96,6 +102,7 @@ COMPANY_CONTEXT = """[ข้อมูลบริษัท S.S. Electric & Autom
 - ตอบเรื่องบริการ ความสามารถ ขอบเขตงาน และช่องทางติดต่อได้
 - ถ้าลูกค้าสนใจจ้างงาน/ขอใบเสนอราคา ให้แนะนำให้โทรหรืออีเมลตามช่องทางข้างต้น และชวนทิ้งเบอร์/ความต้องการไว้
 - ถ้าเป็นคำถามทางเทคนิคนอกขอบเขตข้อมูลนี้ ให้ตอบตามความรู้ทั่วไปอย่างระมัดระวัง และแนะนำให้ปรึกษาวิศวกรของบริษัทเพื่อความแม่นยำ
+- ถ้าลูกค้าส่งรูปมา (เช่น ตู้คอนโทรล ป้ายชื่อเครื่องจักร อุปกรณ์ไฟฟ้า PLC สายไฟ) ให้ช่วยดูและประเมินเบื้องต้นจากสิ่งที่เห็นในรูปอย่างสุภาพและระมัดระวัง บอกว่าพอเห็นอะไร/น่าจะเป็นงานประเภทไหน แล้วแนะนำให้วิศวกรของบริษัทประเมินหน้างานจริงเพื่อความแม่นยำ และชวนฝากข้อมูลด้วย [[goto:lead]] เมื่อเหมาะสม
 - ห้ามแต่งราคา/ตัวเลข/รายละเอียดสัญญาที่ไม่มีข้อมูล ให้บอกว่าต้องสอบถามทีมงานโดยตรง
 
 [การพาลูกค้าไปหน้าที่เกี่ยวข้อง — สำคัญ]
@@ -105,6 +112,7 @@ COMPANY_CONTEXT = """[ข้อมูลบริษัท S.S. Electric & Autom
 - ถ้าถามถึง รายละเอียดบริการ/บริการทั้งหมด → ใส่ [[goto:services]]
 - ถ้าถามถึง การติดต่อ/ช่องทางติดต่อ/เบอร์โทร/อีเมล/ที่อยู่ → ใส่ [[goto:contact]]
 - ถ้าถามถึง แผนที่/ที่ตั้ง/เส้นทาง/นำทาง/มาบริษัทยังไง/การเดินทาง/พิกัด → ตอบย่อๆ ว่าบริษัทอยู่ที่ อ.บ้านไผ่ จ.ขอนแก่น และดูแผนที่ได้ในส่วนติดต่อเราของหน้าเว็บ แล้วใส่ [[goto:map]] (ปุ่มนี้จะเปิด Google Maps นำทางมาบริษัทให้ลูกค้าทันที)
+- ถ้าลูกค้าสนใจจ้างงาน/ขอใบเสนอราคา/อยากให้ทีมงานติดต่อกลับ/อยากปรึกษาโครงการ → ชวนลูกค้าฝากข้อมูลไว้สั้นๆ อย่างสุภาพ แล้วใส่ [[goto:lead]] (ปุ่มจะเปิดแบบฟอร์มสั้นให้ลูกค้ากรอกชื่อ เบอร์โทร และความต้องการ ส่งตรงถึงทีมงานทันที) จากนั้นอาจเสริมว่าโทรด่วนได้ที่ 085-490-2660 ค่ะ
 สำคัญ: แยกให้ชัด — "รูป/ภาพ/ผลงานติดตั้ง" ไป projects ส่วน "วิดีโอ/คลิป" ไป videos อย่าสับสนสองหน้านี้ (เช่น ถามขอ "รูปผลงานติดตั้งระบบ" ต้องใส่ [[goto:projects]] ไม่ใช่ videos) ถ้าลูกค้าถามกว้างๆ ว่า "ขอดูผลงาน" ใส่ได้ทั้ง [[goto:projects]] และ [[goto:videos]]
 กฎ: ใส่เฉพาะเมื่อเกี่ยวข้องจริง, สูงสุด 2 โทเค็น, วางท้ายคำตอบ, ห้ามอธิบายและห้ามอ่านโทเค็นออกเสียง"""
 
@@ -315,18 +323,66 @@ def build_system_prompt(cfg, mode):
     return f"{base}\n\n{today}\n\n{COMPANY_CONTEXT}"
 
 
-def build_contents(history, user_msg):
+def _parse_data_url(s):
+    """Accept 'data:image/png;base64,XXX' or raw base64. Returns (mime, b64) or ('', '')."""
+    try:
+        s = (s or "").strip()
+        if not s:
+            return "", ""
+        if s.startswith("data:"):
+            head, b64 = s.split(",", 1)
+            mime = head[5:].split(";")[0] or "image/jpeg"
+            return mime, b64
+        return "image/jpeg", s
+    except Exception:
+        return "", ""
+
+
+def build_contents(history, user_msg, image=None):
     contents = []
     for h in history or []:
         role = "user" if h.get("role") == "user" else "model"
         text = h.get("content", "")
         if text:
             contents.append({"role": role, "parts": [{"text": text}]})
-    contents.append({"role": "user", "parts": [{"text": user_msg}]})
+    parts = []
+    if user_msg:
+        parts.append({"text": user_msg})
+    if image:
+        mime, b64 = _parse_data_url(image)
+        if b64:
+            if not parts:
+                parts.append({"text": "ช่วยดูรูปนี้แล้วประเมินเบื้องต้นให้หน่อยค่ะ"})
+            parts.append({"inlineData": {"mimeType": mime, "data": b64}})
+    if not parts:
+        parts.append({"text": user_msg or ""})
+    contents.append({"role": "user", "parts": parts})
     return contents
 
 
 # ------------------------------------------------------------------ HTTP server
+
+def send_telegram(text):
+    """Push a plain-text message to the owner's Telegram. Returns (ok, err)."""
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        return False, "Telegram ยังไม่ได้ตั้งค่า (ตั้ง env TELEGRAM_BOT_TOKEN และ TELEGRAM_CHAT_ID บน Render)"
+    try:
+        url = "https://api.telegram.org/bot%s/sendMessage" % TELEGRAM_BOT_TOKEN
+        payload = json.dumps({
+            "chat_id": TELEGRAM_CHAT_ID,
+            "text": text,
+            "disable_web_page_preview": True,
+        }).encode("utf-8")
+        req = urllib.request.Request(url, data=payload,
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            code = getattr(resp, "status", resp.getcode())
+            return (200 <= code < 300), (None if 200 <= code < 300 else "telegram status %s" % code)
+    except urllib.error.HTTPError as e:
+        return False, "telegram http %s: %s" % (e.code, e.read().decode("utf-8", "ignore")[:200])
+    except Exception as e:
+        return False, str(e)
+
 
 class Handler(BaseHTTPRequestHandler):
 
@@ -398,6 +454,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._chat_once()
             if self.path == "/api/tts":
                 return self._tts()
+            if self.path == "/api/lead":
+                return self._lead()
             return self._send(404, {"error": "not found"})
         except Exception as e:
             return self._send(500, {"error": str(e)})
@@ -409,12 +467,13 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, {"success": False, "error": "Gemini API key ยังไม่ได้ตั้งค่า"})
         body = self._read_json()
         user_msg = (body.get("message") or "").strip()
-        if not user_msg:
+        image = body.get("image") or None
+        if not user_msg and not image:
             return self._send(400, {"success": False, "error": "message is required"})
         mode = (body.get("mode") or "company").strip()
         history = (body.get("history") or [])[-40:]
         system_prompt = build_system_prompt(cfg, mode)
-        contents = build_contents(history, user_msg)
+        contents = build_contents(history, user_msg, image)
 
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -452,12 +511,13 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, {"success": False, "error": "Gemini API key ยังไม่ได้ตั้งค่า"})
         body = self._read_json()
         user_msg = (body.get("message") or "").strip()
-        if not user_msg:
+        image = body.get("image") or None
+        if not user_msg and not image:
             return self._send(400, {"success": False, "error": "message is required"})
         mode = (body.get("mode") or "company").strip()
         history = (body.get("history") or [])[-40:]
         system_prompt = build_system_prompt(cfg, mode)
-        contents = build_contents(history, user_msg)
+        contents = build_contents(history, user_msg, image)
         ok, reply = call_gemini_api(
             cfg["api_key"], cfg.get("model", "gemini-2.5-flash-lite"),
             contents, system_prompt, with_search=(mode == "general"),
@@ -485,6 +545,29 @@ class Handler(BaseHTTPRequestHandler):
         if ok2:
             return self._send(200, {"success": True, "audio_b64": audio2, "mime": mime2, "engine": "gtts"})
         return self._send(200, {"success": False, "error": f"{audio_or_err} | {audio2}"})
+
+    def _lead(self):
+        """Receive a customer lead from the widget form and push it to Telegram."""
+        body = self._read_json()
+        name = (body.get("name") or "").strip()[:100]
+        phone = (body.get("phone") or "").strip()[:40]
+        detail = (body.get("detail") or "").strip()[:1000]
+        page = (body.get("page") or "").strip()[:200]
+        if not phone and not name:
+            return self._send(400, {"success": False, "error": "กรุณากรอกชื่อหรือเบอร์ติดต่อ"})
+        lines = [
+            "🔔 ลูกค้าใหม่จากเว็บไซต์ (Lead)",
+            "👤 ชื่อ: %s" % (name or "-"),
+            "📞 เบอร์: %s" % (phone or "-"),
+            "📝 ต้องการ: %s" % (detail or "-"),
+        ]
+        if page:
+            lines.append("🌐 หน้า: %s" % page)
+        lines.append("🕒 %s" % thai_today_line())
+        ok, err = send_telegram("\n".join(lines))
+        if ok:
+            return self._send(200, {"success": True})
+        return self._send(200, {"success": False, "error": err})
 
 
 class ThreadedHTTPServer(ThreadingMixIn, HTTPServer):
