@@ -338,21 +338,24 @@ def _parse_data_url(s):
         return "", ""
 
 
-def build_contents(history, user_msg, image=None):
+def build_contents(history, user_msg, image=None, images=None):
     contents = []
     for h in history or []:
         role = "user" if h.get("role") == "user" else "model"
         text = h.get("content", "")
         if text:
             contents.append({"role": role, "parts": [{"text": text}]})
+    imgs = list(images or [])
+    if image:
+        imgs.append(image)
     parts = []
     if user_msg:
         parts.append({"text": user_msg})
-    if image:
-        mime, b64 = _parse_data_url(image)
+    for im in imgs[:6]:          # cap to keep payload sane
+        mime, b64 = _parse_data_url(im)
         if b64:
             if not parts:
-                parts.append({"text": "ช่วยดูรูปนี้แล้วประเมินเบื้องต้นให้หน่อยค่ะ"})
+                parts.append({"text": "ช่วยดูรูปเหล่านี้แล้วประเมินเบื้องต้นให้หน่อยค่ะ"})
             parts.append({"inlineData": {"mimeType": mime, "data": b64}})
     if not parts:
         parts.append({"text": user_msg or ""})
@@ -468,12 +471,13 @@ class Handler(BaseHTTPRequestHandler):
         body = self._read_json()
         user_msg = (body.get("message") or "").strip()
         image = body.get("image") or None
-        if not user_msg and not image:
+        images = body.get("images") or None
+        if not user_msg and not image and not images:
             return self._send(400, {"success": False, "error": "message is required"})
         mode = (body.get("mode") or "company").strip()
         history = (body.get("history") or [])[-40:]
         system_prompt = build_system_prompt(cfg, mode)
-        contents = build_contents(history, user_msg, image)
+        contents = build_contents(history, user_msg, image, images)
 
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -512,12 +516,13 @@ class Handler(BaseHTTPRequestHandler):
         body = self._read_json()
         user_msg = (body.get("message") or "").strip()
         image = body.get("image") or None
-        if not user_msg and not image:
+        images = body.get("images") or None
+        if not user_msg and not image and not images:
             return self._send(400, {"success": False, "error": "message is required"})
         mode = (body.get("mode") or "company").strip()
         history = (body.get("history") or [])[-40:]
         system_prompt = build_system_prompt(cfg, mode)
-        contents = build_contents(history, user_msg, image)
+        contents = build_contents(history, user_msg, image, images)
         ok, reply = call_gemini_api(
             cfg["api_key"], cfg.get("model", "gemini-2.5-flash-lite"),
             contents, system_prompt, with_search=(mode == "general"),
