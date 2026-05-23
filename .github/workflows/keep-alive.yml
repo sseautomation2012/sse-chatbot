@@ -1,0 +1,19 @@
+name: keep-alive
+
+# Keep the Render free instance awake so the chatbot answers instantly
+# (Render free tier sleeps after ~15 min idle -> first request is slow ~50s).
+# Pings /health every 10 minutes during Thai active hours (07:00-21:00 GMT+7
+# = 00:00-14:00 UTC); lets it sleep overnight to save free instance-hours.
+
+on:
+  schedule:
+    - cron: '*/10 0-14 * * *'
+  workflow_dispatch: {}   # allow manual run from the Actions tab
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping Render health endpoint
+        run: |
+          curl -fsS --max-time 60 https://sse-chatbot.onrender.com/health && echo " <- ok" || echo "ping failed (ignored)"
