@@ -9,6 +9,7 @@ trimmed to just the chat endpoints and adapted for a public marketing site.
 Endpoints (all CORS-enabled for cross-origin use from sseautomation.org):
   GET  /                  -> health check
   GET  /api/chat/config   -> {"enabled": bool, "model": str}
+  POST /api/lead/file?ticket=&name=  (raw body) one file for the lead -> {"success"}
   GET  /api/tts/config    -> {"enabled": bool, "voice_name": str}
   POST /api/chat/stream   -> SSE stream of {"type":"delta","text":...}
   POST /api/chat          -> {"success", "reply"} (non-streaming fallback)
@@ -22,11 +23,15 @@ Config:
 
 import os
 import json
+import threading
 import time
 import base64
+import re
+import secrets
+import urllib.parse
 import urllib.request
 import urllib.error
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from socketserver import ThreadingMixIn
 
@@ -42,6 +47,18 @@ ALLOWED_ORIGIN = os.environ.get("ALLOWED_ORIGIN", "*")
 #   TELEGRAM_CHAT_ID    -> the owner's numeric id (from @userinfobot) or a group id
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+
+
+# Male voice for the V2 robot (Azure Speech "Niwat", the voice OEE Monitor uses). Set BOTH on Render:
+#   AZURE_SPEECH_KEY, AZURE_SPEECH_REGION (e.g. southeastasia)
+AZURE_SPEECH_KEY = os.environ.get("AZURE_SPEECH_KEY", "").strip()
+AZURE_SPEECH_REGION = os.environ.get("AZURE_SPEECH_REGION", "").strip()
+ROBOT_VOICE = "th-TH-NiwatNeural"
+# Anyone can call /api/tts, and Azure charges per character: stop after this many characters a day (UTC).
+# 16000 a day stays inside the free tier's 500000 a month.
+AZURE_TTS_DAILY_CHARS = int(os.environ.get("AZURE_TTS_DAILY_CHARS", "16000"))
+_azure_used = {"day": "", "chars": 0}
+_azure_lock = threading.Lock()
 
 
 # ------------------------------------------------------------------ config
@@ -134,7 +151,7 @@ _THAI_DAYS = ["จันทร์", "อังคาร", "พุธ", "พฤ�
 
 
 def thai_today_line():
-    n = datetime.now()
+    n = datetime.now(timezone(timedelta(hours=7)))   # Render's clock is UTC
     return (
         f"วันที่ปัจจุบัน: วัน{_THAI_DAYS[n.weekday()]}ที่ {n.day} "
         f"{_THAI_MONTHS[n.month - 1]} พ.ศ. {n.year + 543} เวลา {n.strftime('%H:%M')} น."
@@ -289,6 +306,31 @@ def call_edge_tts(cfg, text):
         return False, f"Edge TTS failed: {e}", "audio/mpeg"
 
 
+def call_azure_tts(text):
+    """Azure Speech, Thai male voice. Returns (ok, b64_or_err, mime)."""
+    if not (AZURE_SPEECH_KEY and AZURE_SPEECH_REGION):
+        return False, "AZURE_SPEECH_KEY / AZURE_SPEECH_REGION not set", "audio/mpeg"
+    today = datetime.utcnow().strftime("%Y-%m-%d")
+    with _azure_lock:
+        if _azure_used["day"] != today:
+            _azure_used.update(day=today, chars=0)
+        if _azure_used["chars"] + len(text) > AZURE_TTS_DAILY_CHARS:
+            return False, "Daily voice limit reached", "audio/mpeg"
+        _azure_used["chars"] += len(text)
+    from xml.sax.saxutils import escape
+    ssml = (f"<speak version='1.0' xml:lang='th-TH'><voice name='{ROBOT_VOICE}'>{escape(text)}</voice></speak>").encode("utf-8")
+    req = urllib.request.Request(
+        f"https://{AZURE_SPEECH_REGION}.tts.speech.microsoft.com/cognitiveservices/v1", data=ssml, method="POST",
+        headers={"Ocp-Apim-Subscription-Key": AZURE_SPEECH_KEY, "Content-Type": "application/ssml+xml",
+                 "X-Microsoft-OutputFormat": "audio-24khz-48kbitrate-mono-mp3", "User-Agent": "SSE-Robot"})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            data = resp.read()
+        return (True, base64.b64encode(data).decode("ascii"), "audio/mpeg") if data else (False, "Azure returned empty audio", "audio/mpeg")
+    except Exception as e:
+        return False, f"Azure TTS failed: {e}", "audio/mpeg"
+
+
 def call_gtts(text, lang="th"):
     """Fallback TTS via Google Translate TTS (free, no key, works from cloud IPs).
     Edge TTS is blocked from datacenter IPs (Render), so this is the production voice.
@@ -311,7 +353,20 @@ def call_gtts(text, lang="th"):
 
 # ------------------------------------------------------------------ system prompt builder
 
-def build_system_prompt(cfg, mode):
+ROBOT_PERSONA = (
+    "\n\n[บุคลิกที่ต้องใช้ แทนที่บุคลิกด้านบนทั้งหมด]\n"
+    "- คุณคือหุ่นยนต์ผู้ช่วยชายของ S.S. Electric & Automation แทนตัวเองว่า 'ผม' ลงท้ายด้วย 'ครับ' เสมอ "
+    "ห้ามใช้ 'ค่ะ' 'คะ' 'ดิฉัน'\n- พูดกระชับ คล่อง ตรงประเด็น"
+)
+
+
+def build_system_prompt(cfg, mode, persona=""):
+    """persona == "robot" is sent only by website V2; every other caller keeps the current behaviour."""
+    prompt = _base_system_prompt(cfg, mode)
+    return prompt + ROBOT_PERSONA if persona == "robot" else prompt
+
+
+def _base_system_prompt(cfg, mode):
     base = cfg.get("system_prompt", DEFAULT_SYSTEM_PROMPT)
     today = thai_today_line()
     if mode == "general":
@@ -387,6 +442,73 @@ def send_telegram(text):
         return False, str(e)
 
 
+# Files a customer attaches to the call-back form. A file is accepted only with the one-time ticket that /api/lead
+# returns, so nobody can push files to the owner's Telegram without leaving a contact first.
+LEAD_FILE_MB = 20
+LEAD_FILES = 5
+LEAD_DAILY_MB = 300
+LEAD_FILE_TYPES = {"pdf", "jpg", "jpeg", "png", "webp", "heic", "doc", "docx", "xls", "xlsx", "csv", "ppt", "pptx", "txt",
+                   "dwg", "dxf", "step", "stp", "igs", "iges", "stl", "zip", "rar", "7z", "mp4", "mov"}
+_tickets = {}                              # ticket -> [expires, files left, who]
+_lead_used = {"day": "", "bytes": 0}
+_lead_lock = threading.Lock()
+_lead_slots = threading.BoundedSemaphore(2)   # two uploads at a time keep the small server's memory safe
+
+
+def new_ticket(who):
+    now = time.time()
+    with _lead_lock:
+        for k in [k for k, v in _tickets.items() if v[0] < now]:
+            del _tickets[k]
+        ticket = secrets.token_urlsafe(18)
+        _tickets[ticket] = [now + 1800, LEAD_FILES, who]
+    return ticket
+
+
+def claim_file(ticket, size):
+    """Use one of the ticket's files. Returns (who, None) or (None, error)."""
+    today = datetime.utcnow().strftime("%Y-%m-%d")
+    with _lead_lock:
+        t = _tickets.get(ticket)
+        if not t or t[0] < time.time():
+            return None, "expired"
+        if t[1] <= 0:
+            return None, "too many files"
+        if _lead_used["day"] != today:
+            _lead_used.update(day=today, bytes=0)
+        if _lead_used["bytes"] + size > LEAD_DAILY_MB * 1048576:
+            return None, "daily limit"
+        t[1] -= 1
+        _lead_used["bytes"] += size
+        return t[2], None
+
+
+def release_file(ticket, size):
+    """The file did not arrive: let the customer try it again."""
+    with _lead_lock:
+        if ticket in _tickets:
+            _tickets[ticket][1] += 1
+        _lead_used["bytes"] = max(0, _lead_used["bytes"] - size)
+
+
+def send_telegram_file(name, data, caption):
+    """Push one file to the owner's Telegram as a document. Returns (ok, err)."""
+    b = "sse" + secrets.token_hex(16)
+    field = lambda k, v: ("--%s\r\nContent-Disposition: form-data; name=\"%s\"\r\n\r\n%s\r\n" % (b, k, v)).encode("utf-8")
+    head = (field("chat_id", TELEGRAM_CHAT_ID) + field("caption", caption[:1000]) + field("disable_content_type_detection", "true")
+            + ("--%s\r\nContent-Disposition: form-data; name=\"document\"; filename=\"%s\"\r\nContent-Type: application/octet-stream\r\n\r\n" % (b, name)).encode("utf-8"))
+    try:
+        req = urllib.request.Request("https://api.telegram.org/bot%s/sendDocument" % TELEGRAM_BOT_TOKEN,
+                                     data=b"".join([head, data, ("\r\n--%s--\r\n" % b).encode()]),
+                                     headers={"Content-Type": "multipart/form-data; boundary=" + b})
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            return bool(json.loads(resp.read().decode("utf-8")).get("ok")), None
+    except urllib.error.HTTPError as e:
+        return False, "telegram http %s" % e.code
+    except Exception as e:
+        return False, type(e).__name__          # never echo the address: it holds the bot token
+
+
 class Handler(BaseHTTPRequestHandler):
 
     def _cors(self):
@@ -438,12 +560,15 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, {
                     "enabled": cfg is not None,
                     "model": cfg.get("model", "") if cfg else "",
+                    "lead_files": {"max_mb": LEAD_FILE_MB, "max_files": LEAD_FILES, "types": sorted(LEAD_FILE_TYPES)}
+                    if TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID else None,
                 })
             if self.path == "/api/tts/config":
                 tcfg = load_edge_tts_config()
                 return self._send(200, {
                     "enabled": tcfg is not None,
                     "voice_name": tcfg.get("voice", "") if tcfg else "",
+                    "robot_voice": ROBOT_VOICE if tcfg and AZURE_SPEECH_KEY and AZURE_SPEECH_REGION else "",
                 })
             return self._send(404, {"error": "not found"})
         except Exception as e:
@@ -457,6 +582,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._chat_once()
             if self.path == "/api/tts":
                 return self._tts()
+            if self.path.split("?")[0] == "/api/lead/file":
+                return self._lead_file()
             if self.path == "/api/lead":
                 return self._lead()
             return self._send(404, {"error": "not found"})
@@ -476,7 +603,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(400, {"success": False, "error": "message is required"})
         mode = (body.get("mode") or "company").strip()
         history = (body.get("history") or [])[-40:]
-        system_prompt = build_system_prompt(cfg, mode)
+        system_prompt = build_system_prompt(cfg, mode, body.get("persona") or "")
         contents = build_contents(history, user_msg, image, images)
 
         self.send_response(200)
@@ -521,7 +648,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(400, {"success": False, "error": "message is required"})
         mode = (body.get("mode") or "company").strip()
         history = (body.get("history") or [])[-40:]
-        system_prompt = build_system_prompt(cfg, mode)
+        system_prompt = build_system_prompt(cfg, mode, body.get("persona") or "")
         contents = build_contents(history, user_msg, image, images)
         ok, reply = call_gemini_api(
             cfg["api_key"], cfg.get("model", "gemini-2.5-flash-lite"),
@@ -541,6 +668,11 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(400, {"success": False, "error": "text is required"})
         if len(text) > 5000:
             text = text[:5000]
+        if body.get("persona") == "robot":  # V2 robot: male voice or nothing, never the female fallback
+            ok, audio_or_err, mime = call_azure_tts(text)
+            if ok:
+                return self._send(200, {"success": True, "audio_b64": audio_or_err, "mime": mime, "engine": "azure", "voice": ROBOT_VOICE})
+            return self._send(200, {"success": False, "error": audio_or_err})
         # Try Edge TTS first (premium Premwadee voice). It works from a dev machine
         # but is blocked from datacenter IPs, so fall back to gTTS on the server.
         ok, audio_or_err, mime = call_edge_tts(tcfg, text)
@@ -569,10 +701,47 @@ class Handler(BaseHTTPRequestHandler):
         if page:
             lines.append("🌐 หน้า: %s" % page)
         lines.append("🕒 %s" % thai_today_line())
+        try:
+            files = max(0, min(LEAD_FILES, int(body.get("files") or 0)))
+        except (TypeError, ValueError):
+            files = 0
+        if files:
+            lines.append("📎 กำลังแนบไฟล์: %d ไฟล์" % files)
         ok, err = send_telegram("\n".join(lines))
         if ok:
-            return self._send(200, {"success": True})
+            return self._send(200, {"success": True, "ticket": new_ticket("%s %s" % (name or "-", phone or "-"))} if files else {"success": True})
         return self._send(200, {"success": False, "error": err})
+
+    def _lead_file(self):
+        """One attached file, sent as the raw request body: /api/lead/file?ticket=...&name=..."""
+        self.close_connection = True            # a refused upload is not read to the end
+        q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+        ticket = (q.get("ticket") or [""])[0]
+        name = re.sub(r'[\x00-\x1f\x7f"\\/:*?<>|]+', "_", (q.get("name") or [""])[0]).strip(" .")
+        stem, _, ext = name.rpartition(".")
+        size = int(self.headers.get("Content-Length", 0) or 0)
+        if not stem or ext.lower() not in LEAD_FILE_TYPES:
+            return self._send(200, {"success": False, "error": "type"})
+        if size <= 0 or size > LEAD_FILE_MB * 1048576:
+            return self._send(200, {"success": False, "error": "size"})
+        if not _lead_slots.acquire(timeout=60):
+            return self._send(200, {"success": False, "error": "busy"})
+        try:
+            who, err = claim_file(ticket, size)
+            if err:
+                return self._send(200, {"success": False, "error": err})
+            ok = False
+            try:
+                self.connection.settimeout(60)
+                data = self.rfile.read(size)
+                if len(data) == size:
+                    ok, err = send_telegram_file(stem[:90] + "." + ext, data, "📎 ไฟล์จากลูกค้า: %s" % who)
+            finally:
+                if not ok:
+                    release_file(ticket, size)
+            return self._send(200, {"success": True} if ok else {"success": False, "error": err or "incomplete"})
+        finally:
+            _lead_slots.release()
 
 
 class ThreadedHTTPServer(ThreadingMixIn, HTTPServer):
